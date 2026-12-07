@@ -14,20 +14,29 @@
 -- The marker format MUST match DiscordBuddyCompanion.ps1.
 
 local ADDON_NAME, ns = ...
-ns.VERSION = "1.0.0"
+ns.VERSION = "1.4.1"
 
 -------------------------------------------------------------------------------
--- Marker format v3 (row-major, COLS blocks per row)
---   blocks 1-3: red, green, blue signature
---   then bits: test(1) | length(7) | flags(8) | payload bytes(8 each) | checksum(8)
---   payload  = eventKey .. "\31" .. message      (UTF-8, max 127 bytes)
+-- Marker format v4 (row-major, COLS blocks per row)
+--   blocks 1-3: red, blue, green signature   (v3 used red, green, blue)
+--   then bits: test(1) | length(8) | flags(8) | payload bytes(8 each) | checksum(8)
+--   payload  = eventKey .. "\31" .. message      (UTF-8, max 255 bytes)
 --   flags    bit 0 = a clean screenshot follows
 --   checksum = (length + flags + sum of payload bytes) % 256
 -------------------------------------------------------------------------------
+-- Marker format v5 (1.2+, used when screenshots can be saved as PNG)
+--   A thin strip at the top-left, blocks STRIP_PX screen pixels wide.
+--   Row 0: red, blue, green, then white/black clock blocks, then red, blue.
+--   Rows 1+: the same bits as v4, as many columns per row as row 0 minus the
+--   final blue block. The marker shot is saved as a lossless PNG (the clean
+--   shot stays JPG), so the strip can be tiny.
+-------------------------------------------------------------------------------
+local STRIP_PX    = 3
+local STRIP_MAXC  = 400
 local BLOCK_FRAC  = 0.012
-local COLS        = 40
-local SIGNATURE   = { {1, 0, 0}, {0, 1, 0}, {0, 0, 1} }
-local MAX_PAYLOAD = 127
+local COLS        = 64
+local SIGNATURE   = { {1, 0, 0}, {0, 0, 1}, {0, 1, 0} }
+local MAX_PAYLOAD = 255
 
 local QUEUE_GAP   = 3.0   -- seconds between queued captures
 local MAX_QUEUE   = 5
@@ -52,12 +61,16 @@ ns.EVENTS = {
       msg = "**{name}** looted **{detail}**!" },
     { key = "rare",       label = "Rare kill",             on = false,
       msg = "**{name}** slew the rare **{detail}**!" },
+    { key = "pvpkill",    label = "World PvP kill",        on = true, throttle = 2,
+      msg = "**{name}** killed {detail} in {zone}!" },
+    { key = "elite",      label = "Elite kill (solo)",     on = false,
+      msg = "**{name}** took down the elite **{detail}** solo!" },
     { key = "boss",       label = "First boss kill",       on = false,
       msg = "**{name}** defeated **{detail}** for the first time!" },
     { key = "gold",       label = "Gold milestone",        on = false,
       msg = "**{name}** now has **{detail}**!" },
     { key = "death",      label = "Death",                 on = false,
-      msg = "**{name}** died at level {level} in {zone}." },
+      msg = "**{name}** died at level {level} in {zone}{detail}" },
     { key = "legacy",     label = "Legacy / achievement",  on = true,
       msg = "**{name}** earned **{detail}**!" },
     { key = "pvp",        label = "PvP rank / honor level", on = true,
@@ -219,11 +232,54 @@ local function Utf8Cut(s, maxBytes)
 end
 ns.Utf8Cut = Utf8Cut
 
-local function Encode(payload, isTest, flags)
+-- Size of one screen pixel in the marker's units, and the screen width in
+-- pixels. nil if the client can't tell us.
+local function StripGeometry()
+    if not GetPhysicalScreenSize or not GetScreenHeight then return nil end
+    local physW, physH = GetPhysicalScreenSize()
+    if not physW or not physH or physW < 200 or physH < 200 then return nil end
+    MarkerParent()
+    local unitsPerPx = GetScreenHeight() * UIParent:GetEffectiveScale() / (physH * marker:GetEffectiveScale())
+    if not unitsPerPx or unitsPerPx <= 0 then return nil end
+    -- 20% margin in case the pixel size is off; the companion finds the end
+    local cols = math.min(STRIP_MAXC, math.floor(physW / STRIP_PX * 0.8))
+    return { u = unitsPerPx * STRIP_PX, cols = cols }
+end
+
+local WHITE, BLACK = { 1, 1, 1 }, { 0, 0, 0 }
+local function DrawStrip(bits, g)
+    local C, s = g.cols, g.u
+    local cells = {}
+    -- row 0: signature, clock, end
+    cells[1] = { 0, 0, SIGNATURE[1] }; cells[2] = { 1, 0, SIGNATURE[2] }; cells[3] = { 2, 0, SIGNATURE[3] }
+    for col = 3, C - 2 do cells[#cells + 1] = { col, 0, ((col - 3) % 2 == 0) and WHITE or BLACK } end
+    cells[#cells + 1] = { C - 1, 0, SIGNATURE[1] }
+    cells[#cells + 1] = { C, 0, SIGNATURE[2] }
+    for i, v in ipairs(bits) do
+        local k = i - 1
+        cells[#cells + 1] = { k % C, 1 + math.floor(k / C), (v == 1) and WHITE or BLACK }
+    end
+    marker:SetSize(s * (C + 1), s * (1 + math.ceil(#bits / C)))
+    for i = 1, math.max(#cells, #blocks) do
+        local tex = GetBlock(i)
+        local cell = cells[i]
+        if cell then
+            tex:ClearAllPoints()
+            tex:SetSize(s, s)
+            tex:SetPoint("TOPLEFT", marker, "TOPLEFT", cell[1] * s, -cell[2] * s)
+            tex:SetColorTexture(cell[3][1], cell[3][2], cell[3][3], 1)
+            tex:Show()
+        else
+            tex:Hide()
+        end
+    end
+end
+
+local function Encode(payload, isTest, flags, strip)
     payload = Utf8Cut(payload, MAX_PAYLOAD)
     local bits = {}
     PushBits(bits, isTest and 1 or 0, 1)
-    PushBits(bits, #payload, 7)
+    PushBits(bits, #payload, 8)
     PushBits(bits, flags, 8)
     local sum = #payload + flags
     for i = 1, #payload do
@@ -233,6 +289,10 @@ local function Encode(payload, isTest, flags)
     end
     PushBits(bits, sum % 256, 8)
 
+    if strip then
+        DrawStrip(bits, strip)
+        return
+    end
     local size = MarkerParent():GetHeight() * BLOCK_FRAC
     local total = #SIGNATURE + #bits
     marker:SetSize(size * COLS, size * math.ceil(total / COLS))
@@ -319,9 +379,13 @@ function ns.FormatMessage(key, vars)
     local all = {
         name   = ns.Escape(vars.name or ns.PlayerName()),
         level  = vars.level or UnitLevel("player"),
-        detail = ns.Escape(vars.detail or ""),
+        detail = vars.detailRaw and (vars.detail or "") or ns.Escape(vars.detail or ""),
         zone   = ns.Escape(vars.zone or (GetRealZoneText and GetRealZoneText()) or ""),
     }
+    -- extra per-event placeholders, e.g. {victim} {race} {class} {spell} {damage}
+    for k, v in pairs(vars.fields or {}) do
+        if all[k] == nil then all[k] = ns.Escape(tostring(v)) end
+    end
     return Fill(template, all)
 end
 
@@ -332,21 +396,110 @@ end
 
 local RunQueue
 
+-- WoW flashes "Screen captured" in the middle of the screen after every
+-- screenshot (ActionStatus). Mute it while DiscordBuddy is capturing, so it
+-- doesn't pop up or end up in the clean shot.
+local muted = false
+local function MuteCaptureMessage(on)
+    local f = _G.ActionStatus
+    if not f or not f.UnregisterEvent or muted == on then return end
+    muted = on
+    pcall(function()
+        if on then
+            f:UnregisterEvent("SCREENSHOT_SUCCEEDED")
+            f:UnregisterEvent("SCREENSHOT_STARTED")
+        else
+            f:RegisterEvent("SCREENSHOT_SUCCEEDED")
+            f:RegisterEvent("SCREENSHOT_STARTED")
+        end
+    end)
+end
+
+-- Hide the marker the moment the marker screenshot has been saved, so it is
+-- only on screen for a few frames.
+-- The marker shot is saved as PNG when the client allows it (lossless, so
+-- the marker can be a thin strip). The player's own format is put back right
+-- after, and again at login in case the game closed in between.
+local function ShotFormat()
+    local ok, v = pcall(GetCVar, "screenshotFormat")
+    return ok and v or nil
+end
+
+local function SetShotFormat(fmt)
+    if not SetCVar or not fmt then return false end
+    pcall(SetCVar, "screenshotFormat", fmt)
+    return ShotFormat() == fmt
+end
+
+local function RestoreShotFormat()
+    local db = ns.db
+    if db and db.restoreShotFormat then
+        SetShotFormat(db.restoreShotFormat)
+        db.restoreShotFormat = nil
+    end
+end
+ns.RestoreShotFormat = RestoreShotFormat
+
+local shotWatch = CreateFrame("Frame")
+shotWatch:SetScript("OnEvent", function(self)
+    self:UnregisterAllEvents()
+    marker:Hide()
+    RestoreShotFormat()
+end)
+
+-- Run fn after the marker has been drawn for two frames.
+local function AfterFrames(n, fn)
+    local f = CreateFrame("Frame")
+    f:SetScript("OnUpdate", function(self)
+        n = n - 1
+        if n <= 0 then self:SetScript("OnUpdate", nil); fn() end
+    end)
+end
+
 local function Capture(item)
     busy = true
     local mode = ns.db.shotMode
     local clean = mode ~= "none"
-    Encode(item.key .. "\31" .. item.message, item.test, clean and 1 or 0)
+    local strip = nil
+    if not ns.db.classicMarker then
+        local before = ShotFormat()
+        if before and before ~= "png" then
+            strip = StripGeometry()
+            if strip and SetShotFormat("png") then
+                ns.db.restoreShotFormat = before
+            else
+                strip = nil
+            end
+        elseif before == "png" then
+            strip = StripGeometry()      -- the player already saves PNGs
+        end
+    end
+    Encode(item.key .. "\31" .. item.message, item.test, clean and 1 or 0, strip)
     HideForShot(false)
+    MuteCaptureMessage(true)
     marker:Show()
-    C_Timer.After(0.3, function() Shoot("Marker") end)
+    local shot = false
+    local function MarkerShot()
+        if shot then return end
+        shot = true
+        shotWatch:RegisterEvent("SCREENSHOT_SUCCEEDED")
+        shotWatch:RegisterEvent("SCREENSHOT_FAILED")
+        Shoot("Marker")
+    end
+    AfterFrames(2, MarkerShot)
+    C_Timer.After(0.3, MarkerShot)              -- fallback
     C_Timer.After(1.6, function()
+        shotWatch:UnregisterAllEvents()
         marker:Hide()
+        RestoreShotFormat()
         if clean then RestoreAfterShot(); HideForShot(mode == "nochat") end
     end)
     if clean then C_Timer.After(1.9, function() Shoot("Clean") end) end
     C_Timer.After(2.3, function()
         RestoreAfterShot()
+        -- leave the message muted a moment longer: the clean shot's
+        -- "Screen captured" event arrives after the file is written
+        C_Timer.After(1.0, function() MuteCaptureMessage(false) end)
         Say("done. If nothing reaches Discord within a few seconds, check that DiscordBuddy Companion is running.")
         C_Timer.After(QUEUE_GAP - 2.3 + 0.7, function()
             busy = false
@@ -367,9 +520,11 @@ function ns.Post(key, vars, opts)
     if not db then return end
     if not opts.test then
         if not db.enabled or not db.events[key] then return end
-        -- the same event type at most once every 20 seconds (stops loot/rare spam)
+        -- the same event type at most once every 20 seconds (stops loot/rare
+        -- spam); some events set a shorter gap
         local now = GetTime()
-        if lastByKey[key] and now - lastByKey[key] < 20 then return end
+        local gap = (ns.EVENT_BY_KEY[key] and ns.EVENT_BY_KEY[key].throttle) or 20
+        if lastByKey[key] and now - lastByKey[key] < gap then return end
         lastByKey[key] = now
     end
     if not db.webhook then
@@ -431,6 +586,54 @@ local function MakeCheck(parent, text, x, y, onClick)
     return cb
 end
 
+-- Dropdown: uses the modern menu dropdown when the client has it, otherwise
+-- the classic UIDropDownMenu, otherwise a button that cycles through the list.
+-- getItems() -> { labels }, isSelected(i) -> bool, onSelect(i).
+-- Returns a frame with :Refresh(text) to update the shown text.
+local function MakeDropdown(parent, name, width, getItems, isSelected, onSelect)
+    local ok, dd = pcall(CreateFrame, "DropdownButton", nil, parent, "WowStyle1DropdownTemplate")
+    if ok and dd and dd.SetupMenu then
+        dd:SetWidth(width)
+        dd:SetupMenu(function(_, root)
+            for i, label in ipairs(getItems()) do
+                root:CreateRadio(label, function() return isSelected(i) end, function() onSelect(i) end)
+            end
+        end)
+        dd.offsetX, dd.offsetY = 0, 0
+        function dd:Refresh(text)
+            if self.GenerateMenu then self:GenerateMenu() end
+            if self.OverrideText then self:OverrideText(text) end
+        end
+        return dd
+    end
+    if UIDropDownMenu_Initialize and UIDropDownMenu_CreateInfo then
+        dd = CreateFrame("Frame", name, parent, "UIDropDownMenuTemplate")
+        UIDropDownMenu_SetWidth(dd, width - 30)
+        UIDropDownMenu_Initialize(dd, function(_, level)
+            for i, label in ipairs(getItems()) do
+                local info = UIDropDownMenu_CreateInfo()
+                info.text = label
+                info.checked = isSelected(i)
+                info.func = function() onSelect(i) end
+                UIDropDownMenu_AddButton(info, level)
+            end
+        end)
+        dd.offsetX, dd.offsetY = -16, 2        -- the classic template has padding
+        function dd:Refresh(text) UIDropDownMenu_SetText(self, text) end
+        return dd
+    end
+    local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+    b:SetSize(width, 24)
+    b:SetScript("OnClick", function()
+        local n, cur = #getItems(), 1
+        for i = 1, n do if isSelected(i) then cur = i end end
+        onSelect(cur % n + 1)
+    end)
+    b.offsetX, b.offsetY = 0, 0
+    function b:Refresh(text) self:SetText(text) end
+    return b
+end
+
 local function UpdatePanel()
     if not panel then return end
     local db = ns.db
@@ -440,8 +643,10 @@ local function UpdatePanel()
     panel.webhookStatus:SetText("Webhook: " .. (db.webhook and ("|cff40ff40" .. MaskWebhook(db.webhook) .. "|r")
         or "|cffff6060not set|r"))
     panel.modeButton:SetText(SHOT_MODE_LABEL[db.shotMode])
+    panel.discordId:SetText(db.discordId or "")
+    panel.pingMe:SetChecked(db.pingMe and true or false)
     local e = ns.EVENTS[panel.editIndex]
-    panel.editWhich:SetText(e.label)
+    panel.editWhich:Refresh(e.label .. (db.messages[e.key] and " (custom)" or ""))
     panel.message:SetText(db.messages[e.key] or e.msg)
     panel.dirty:SetShown(panel.pending and true or false)
 end
@@ -449,7 +654,7 @@ end
 local function CreatePanel()
     local db = ns.db
     panel = CreateFrame("Frame", "DiscordBuddyPanel", UIParent, "BasicFrameTemplateWithInset")
-    panel:SetSize(500, 560)
+    panel:SetSize(500, 640)
     panel:SetPoint("CENTER")
     panel:SetFrameStrata("DIALOG")
     panel:SetMovable(true)
@@ -516,12 +721,21 @@ local function CreatePanel()
 
     -- Message template editor
     MakeLabel(panel, "Message for:", 18, y)
-    panel.editWhich = MakeButton(panel, "", 200)
-    panel.editWhich:SetPoint("TOPLEFT", 110, y + 5)
-    panel.editWhich:SetScript("OnClick", function()
-        panel.editIndex = panel.editIndex % #ns.EVENTS + 1
-        UpdatePanel()
-    end)
+    panel.editWhich = MakeDropdown(panel, "DiscordBuddyMessageDropdown", 220,
+        function()
+            local labels = {}
+            for i, e in ipairs(ns.EVENTS) do
+                labels[i] = e.label .. (db.messages[e.key] and " (custom)" or "")
+            end
+            return labels
+        end,
+        function(i) return panel.editIndex == i end,
+        function(i)
+            panel.message:ClearFocus()
+            panel.editIndex = i
+            UpdatePanel()
+        end)
+    panel.editWhich:SetPoint("TOPLEFT", 110 + panel.editWhich.offsetX, y + 5 + panel.editWhich.offsetY)
     local reset = MakeButton(panel, "Default", 70)
     reset:SetPoint("LEFT", panel.editWhich, "RIGHT", 6, 0)
     reset:SetScript("OnClick", function()
@@ -555,11 +769,43 @@ local function CreatePanel()
     end)
     MakeLabel(panel, "Hiding chat keeps whispers private.", 328, y - 2, "GameFontDisableSmall"):SetWidth(160)
 
+    -- Tag me: the player's own Discord user ID, shown as their @name on posts
+    y = y - 38
+    MakeLabel(panel, "Your Discord ID", 18, y)
+    panel.discordId = MakeEditBox(panel, 128, y + 5, 156, 20)
+    panel.discordId:SetNumeric(true)
+    local setId = MakeButton(panel, "Set", 44)
+    setId:SetPoint("LEFT", panel.discordId, "RIGHT", 6, 0)
+    local clearId = MakeButton(panel, "Clear", 50)
+    clearId:SetPoint("LEFT", setId, "RIGHT", 4, 0)
+    panel.pingMe = MakeCheck(panel, "Ping me", 400, y + 5, function(v) db.pingMe = v or nil; markDirty() end)
+    MakeLabel(panel, "Optional: tags your posts with your @name. Discord: Settings > Advanced > Developer Mode on, "
+        .. "then right-click your name > Copy User ID. Ping me also notifies you.",
+        18, y - 22, "GameFontDisableSmall"):SetWidth(464)
+    local function applyId()
+        local id = (panel.discordId:GetText() or ""):gsub("%s", "")
+        if id == "" then
+            db.discordId = nil
+        elseif id:match("^%d+$") and #id >= 17 and #id <= 20 then
+            db.discordId = id
+        else
+            Print("that isn't a Discord user ID (17-20 digits). Discord: Settings > Advanced > Developer Mode, "
+                .. "then right-click your name > Copy User ID.")
+            return
+        end
+        panel.discordId:ClearFocus()
+        markDirty()
+        UpdatePanel()
+    end
+    setId:SetScript("OnClick", applyId)
+    panel.discordId:SetScript("OnEnterPressed", applyId)
+    clearId:SetScript("OnClick", function() db.discordId = nil; markDirty(); UpdatePanel() end)
+
     panel.dirty = MakeLabel(panel, "|cffffd100Click Save & Reload so DiscordBuddy Companion sees your changes.|r",
-        18, -484, "GameFontNormalSmall")
+        18, -540, "GameFontNormalSmall")
     panel.dirty:Hide()
     MakeLabel(panel, "Needs |cffffffffDiscordBuddy Companion|r running on your PC (it does the posting).",
-        18, -502, "GameFontDisableSmall")
+        18, -558, "GameFontDisableSmall")
 
     local save = MakeButton(panel, "Save & Reload", 130)
     save:SetPoint("BOTTOMLEFT", 16, 14)
@@ -618,6 +864,9 @@ loader:SetScript("OnEvent", function(_, event, arg1)
         if db.recapEnabled == nil then db.recapEnabled = true end
         if not SHOT_MODE_LABEL[db.shotMode] then db.shotMode = "nochat" end
         db.webhook = NormalizeWebhook(db.webhook)
+        if type(db.discordId) ~= "string" or not db.discordId:match("^%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d?%d?%d?$") then
+            db.discordId = nil
+        end
         db.events = db.events or {}
         for _, e in ipairs(ns.EVENTS) do
             if db.events[e.key] == nil then db.events[e.key] = e.on end
@@ -629,6 +878,7 @@ loader:SetScript("OnEvent", function(_, event, arg1)
         end
         db.history = nil                           -- v2.0 leftovers
         db.addonVersion = ns.VERSION
+        RestoreShotFormat()
         RegisterOptionsCategory()
         for _, fn in ipairs(ns.onLoad) do pcall(fn, db) end
 

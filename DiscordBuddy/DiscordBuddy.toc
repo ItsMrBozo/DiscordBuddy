@@ -2,7 +2,7 @@
 ## Title: DiscordBuddy
 ## Notes: Posts your level-ups, milestones and a weekly recap to a Discord channel. Requires the free DiscordBuddy Companion app on your PC.
 ## Author: MrBozo
-## Version: 1.0.0
+## Version: 1.4.1
 ## SavedVariables: DiscordBuddyDB
 ## IconTexture: Interface\Icons\Achievement_Level_10
 
