@@ -46,7 +46,7 @@ Screenshots you take yourself are never posted. Only the ones the addon tags. Th
 1. **Install the addon** from CurseForge (or copy the `DiscordBuddy` folder into `World of Warcraft\<version>\Interface\AddOns`).
 2. **Install DiscordBuddy Companion** from the Releases page. No admin rights or extra software needed.
    - **Windows:** download `DiscordBuddyCompanion-x.y.z.zip`, unzip it and double-click **`Install.cmd`**. It uses the PowerShell built into Windows and starts every time you sign in. If Windows says "Windows protected your PC", click **More info → Run anyway**.
-   - **Mac:** download `DiscordBuddyCompanion-Mac-x.y.z.zip`, unzip it, then **right-click `Install.command` → Open → Open**. Use right-click the first time, because the script isn't signed. It uses the JavaScript for Automation built into macOS and starts every time you log in.
+   - **Mac:** download `DiscordBuddyCompanion-Mac-x.y.z.zip` and unzip it. Open Terminal, type `zsh ` (with a space), drag **`Install.command`** into the window and press Enter. It should say *Done.* It uses the JavaScript for Automation built into macOS and starts every time you log in. Run `Status.command`, `Check.command` and `Uninstall.command` the same way.
 3. **Create a Discord webhook:** in Discord, open Server Settings → Integrations → Webhooks → New Webhook. Pick a channel, then click **Copy Webhook URL**.
 4. **Connect it in game:** type `/buddy`, paste the URL (Ctrl+V), click **Set**, then **Save & Reload**.
 5. Click **Send test post**. A `[test]` post should show up in your channel within a few seconds.
