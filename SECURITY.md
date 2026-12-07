@@ -7,7 +7,7 @@
 - Delete the tagged "marker" screenshots that the addon creates.
 - Upload one screenshot per event, and post the weekly recap text, to a `https://discord.com/api/webhooks/...` URL.
 - Remember which weekly recaps it already posted, in `%LOCALAPPDATA%\DiscordBuddy\state.json`.
-- Write its own log to `%LOCALAPPDATA%\DiscordBuddy`.
+- Write its own log to `%LOCALAPPDATA%\DiscordBuddy` on Windows, or `~/Library/Application Support/DiscordBuddy` on Mac.
 
 **It does not:**
 - Connect anywhere except Discord webhook URLs. It checks the URL against a strict pattern before every post.

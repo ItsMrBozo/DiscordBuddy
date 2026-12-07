@@ -23,12 +23,18 @@
 #>
 
 $ErrorActionPreference = 'Stop'
-$Version = '1.0.0'
+$Version = '1.3.1'
 
 # ---- Marker format: MUST match DiscordBuddy.lua ---------------------------
 $BlockFrac = 0.012
-$Cols      = 40
-$Signature = @(@(255, 0, 0), @(0, 255, 0), @(0, 0, 255))
+# v4 (addon 1.1+): 64 columns, 8-bit length, red-blue-green signature
+# v3 (addon 1.0):  40 columns, 7-bit length, red-green-blue signature
+$Formats = @(
+    @{ Name = 'v4'; Cols = 64; LengthBits = 8; Signature = @(@(255, 0, 0), @(0, 0, 255), @(0, 255, 0)) },
+    @{ Name = 'v3'; Cols = 40; LengthBits = 7; Signature = @(@(255, 0, 0), @(0, 255, 0), @(0, 0, 255)) }
+)
+# v5 strip: the signature is checked while finding the strip, so none here
+$StripFormat = @{ Name = 'v5'; LengthBits = 8; Signature = @() }
 
 $PollMs           = 500
 $CleanShotTimeout = 10     # seconds to wait for the clean shot after a marker
@@ -177,9 +183,12 @@ function Get-AddonSettings([string]$FlavorPath) {
     if ($null -eq $best) { return $null }
 
     $text = [IO.File]::ReadAllText($best.FullName, [Text.Encoding]::UTF8)
-    $settings = @{ Webhook = $null; Enabled = $true }
+    $settings = @{ Webhook = $null; Enabled = $true; DiscordId = $null
+                   PingMe = ($text -match '\["pingMe"\]\s*=\s*true') }
     $m = [regex]::Match($text, '\["webhook"\]\s*=\s*"((?:[^"\\]|\\.)*)"')
     if ($m.Success) { $settings.Webhook = Get-ValidWebhook (ConvertFrom-LuaString $m.Groups[1].Value) }
+    $idm = [regex]::Match($text, '\["discordId"\]\s*=\s*"(\d{17,20})"')
+    if ($idm.Success) { $settings.DiscordId = $idm.Groups[1].Value }
     if ($text -match '\["enabled"\]\s*=\s*false') { $settings.Enabled = $false }
     return $settings
 }
@@ -199,7 +208,11 @@ function Get-AllAccountSettings([string]$FlavorPath) {
             Webhook      = $null
             RecapEnabled = -not ($text -match '\["recapEnabled"\]\s*=\s*false')
             Recaps       = @{}
+            DiscordId    = $null
+            PingMe       = ($text -match '\["pingMe"\]\s*=\s*true')
         }
+        $idm = [regex]::Match($text, '\["discordId"\]\s*=\s*"(\d{17,20})"')
+        if ($idm.Success) { $entry.DiscordId = $idm.Groups[1].Value }
         $m = [regex]::Match($text, '\["webhook"\]\s*=\s*"((?:[^"\\]|\\.)*)"')
         if ($m.Success) { $entry.Webhook = Get-ValidWebhook (ConvertFrom-LuaString $m.Groups[1].Value) }
         $block = [regex]::Match($text, '\["recaps"\]\s*=\s*\{(.*?)\n\}', [Text.RegularExpressions.RegexOptions]::Singleline)
@@ -214,7 +227,7 @@ function Get-AllAccountSettings([string]$FlavorPath) {
 }
 
 # ---- Marker decoding ----------------------------------------------------------
-function Get-BlockColor($Bitmap, [int]$Index) {
+function Get-BlockColor($Bitmap, [int]$Index, [int]$Cols) {
     $s   = $BlockFrac * $Bitmap.Height
     $col = $Index % $Cols
     $row = [math]::Floor($Index / $Cols)
@@ -236,14 +249,15 @@ function Get-BlockColor($Bitmap, [int]$Index) {
 
 # $Sample is a scriptblock: param($i) -> @(r, g, b). Kept separate from the
 # bitmap so the decoding rules can be tested on their own.
-function Read-MarkerFromSampler([scriptblock]$Sample) {
-    for ($i = 0; $i -lt $Signature.Count; $i++) {
+function Read-MarkerFromSampler([scriptblock]$Sample, $Format) {
+    $sig = $Format.Signature
+    for ($i = 0; $i -lt $sig.Count; $i++) {
         $c = & $Sample $i
         for ($k = 0; $k -lt 3; $k++) {
-            if ([math]::Abs($c[$k] - $Signature[$i][$k]) -gt 70) { return $null }
+            if ([math]::Abs($c[$k] - $sig[$i][$k]) -gt 70) { return $null }
         }
     }
-    $state = @{ Pos = $Signature.Count; Bad = $false }
+    $state = @{ Pos = $sig.Count; Bad = $false }
     $read = {
         param([int]$Bits)
         $v = 0
@@ -257,7 +271,7 @@ function Read-MarkerFromSampler([scriptblock]$Sample) {
         return $v
     }
     $isTest = (& $read 1) -eq 1
-    $length = & $read 7
+    $length = & $read $Format.LengthBits
     $flags  = & $read 8
     if ($state.Bad -or $length -lt 1) { return $null }
     $bytes = New-Object byte[] $length
@@ -279,6 +293,102 @@ function Read-MarkerFromSampler([scriptblock]$Sample) {
     }
 }
 
+# ---- Marker format v5 (addon 1.2+): a thin strip in a lossless PNG -------------
+# Blocks are ~3 screen pixels. Row 0: red, blue, green, white/black clock blocks,
+# then red and blue end blocks. The clock gives the centre of every column.
+# Rows 1+ hold the same bits as v4, one column per row-0 block except the final
+# blue one.
+function Get-PixelClass($p) {
+    $r = [int]$p.R; $g = [int]$p.G; $b = [int]$p.B
+    if ($r -gt 170 -and $g -lt 90 -and $b -lt 90) { return 'R' }
+    if ($b -gt 170 -and $r -lt 90 -and $g -lt 90) { return 'B' }
+    if ($g -gt 170 -and $r -lt 90 -and $b -lt 90) { return 'G' }
+    $mn = [math]::Min($r, [math]::Min($g, $b)); $mx = [math]::Max($r, [math]::Max($g, $b))
+    if ($mn -gt 185) { return 'W' }
+    if ($mx -lt 70) { return 'K' }
+    return 'O'
+}
+
+function Get-StripColumns($Bitmap, [int]$Y) {
+    # runs of same-class pixels along row $Y
+    $runs = New-Object System.Collections.Generic.List[object]
+    $cur = $null
+    for ($x = 0; $x -lt $Bitmap.Width; $x++) {
+        $c = Get-PixelClass ($Bitmap.GetPixel($x, $Y))
+        if ($cur -and $cur.C -eq $c) { $cur.Z = $x; continue }
+        $cur = @{ C = $c; A = $x; Z = $x }
+        $runs.Add($cur)
+    }
+    $i = 0
+    while ($i -lt $runs.Count -and $runs[$i].C -ne 'R') { $i++ }
+    if ($i -ge $runs.Count) { return $null }
+    $want = @('R', 'B', 'G')
+    $centers = New-Object System.Collections.Generic.List[double]
+    $next = 'W'; $clocks = 0
+    for (; $i -lt $runs.Count; $i++) {
+        $r = $runs[$i]; $len = $r.Z - $r.A + 1
+        if ($r.C -eq 'O') {
+            if ($len -gt 1) { return $null }
+            continue
+        }
+        if ($len -gt 8) { return $null }
+        if ($centers.Count -lt 3) {
+            if ($r.C -ne $want[$centers.Count]) { return $null }
+            $centers.Add(($r.A + $r.Z) / 2.0)
+            continue
+        }
+        if ($r.C -eq 'R') {
+            if ($clocks -lt 8) { return $null }
+            for ($j = $i + 1; $j -lt $runs.Count; $j++) {
+                if ($runs[$j].C -eq 'O' -and $runs[$j].Z -eq $runs[$j].A) { continue }
+                if ($runs[$j].C -ne 'B') { return $null }
+                $centers.Add(($r.A + $r.Z) / 2.0)
+                return , $centers.ToArray()
+            }
+            return $null
+        }
+        if ($r.C -ne $next) { return $null }
+        $centers.Add(($r.A + $r.Z) / 2.0)
+        $clocks++
+        $next = if ($next -eq 'W') { 'K' } else { 'W' }
+    }
+    return $null
+}
+
+function Read-Strip($Bitmap) {
+    $maxY = [math]::Min($Bitmap.Height - 1, [math]::Floor($Bitmap.Height * 0.25))
+    foreach ($x in @(1, 2, 0, 3)) {
+        if ($x -ge $Bitmap.Width) { continue }
+        $y = 0
+        while ($y -le $maxY) {
+            if ((Get-PixelClass ($Bitmap.GetPixel($x, $y))) -ne 'R') { $y++; continue }
+            $y0 = $y; $y1 = $y
+            while ($y1 + 1 -lt $Bitmap.Height -and (Get-PixelClass ($Bitmap.GetPixel($x, $y1 + 1))) -eq 'R') { $y1++ }
+            $y = $y1 + 1
+            if ($y1 - $y0 + 1 -gt 8) { continue }
+            $yc = ($y0 + $y1) / 2.0
+            $cols = Get-StripColumns $Bitmap ([int][math]::Floor($yc + 0.5))
+            if (-not $cols) { continue }
+            $script:StripCols = $cols
+            $script:StripY = $yc
+            $script:StripPitch = ($cols[$cols.Count - 1] - $cols[0]) / ($cols.Count - 1)
+            $sampler = {
+                param($i)
+                $c = $script:StripCols
+                $row = 1 + [math]::Floor($i / $c.Count)
+                $px = [int][math]::Floor($c[$i % $c.Count] + 0.5)
+                $py = [int][math]::Floor($script:StripY + $row * $script:StripPitch + 0.5)
+                if ($py -ge $script:MarkerBitmap.Height) { return @(128, 128, 128) }
+                $p = $script:MarkerBitmap.GetPixel($px, $py)
+                return @([double]$p.R, [double]$p.G, [double]$p.B)
+            }
+            $result = Read-MarkerFromSampler $sampler $StripFormat
+            if ($result) { return $result }
+        }
+    }
+    return $null
+}
+
 function Read-Marker([string]$Path) {
     $bytes = [IO.File]::ReadAllBytes($Path)
     $ms = New-Object IO.MemoryStream(, $bytes)
@@ -287,7 +397,14 @@ function Read-Marker([string]$Path) {
         try { $bmp = New-Object System.Drawing.Bitmap($ms) } catch { return $null }
         if ($bmp.Height -lt 100) { return $null }
         $script:MarkerBitmap = $bmp
-        return Read-MarkerFromSampler { param($i) Get-BlockColor $script:MarkerBitmap $i }
+        $strip = Read-Strip $bmp
+        if ($strip) { return $strip }
+        foreach ($fmt in $Formats) {
+            $script:MarkerCols = $fmt.Cols
+            $result = Read-MarkerFromSampler { param($i) Get-BlockColor $script:MarkerBitmap $i $script:MarkerCols } $fmt
+            if ($result) { return $result }
+        }
+        return $null
     } finally {
         $script:MarkerBitmap = $null
         if ($bmp) { $bmp.Dispose() }
@@ -324,7 +441,7 @@ function Get-UploadImage([string]$Path) {
 $Emoji = @{
     level = @(0x1F389); maxlevel = @(0x1F3C6); profession = @(0x1F6E0, 0xFE0F); reputation = @(0x1F91D)
     loot = @(0x1F48E); rare = @(0x2B50); boss = @(0x1F409); gold = @(0x1F4B0); death = @(0x1F480)
-    legacy = @(0x1F4DC); pvp = @(0x2694, 0xFE0F); title = @(0x1F3F7, 0xFE0F); recap = @(0x1F4C5)
+    legacy = @(0x1F4DC); pvp = @(0x2694, 0xFE0F); title = @(0x1F3F7, 0xFE0F); recap = @(0x1F4C5); elite = @(0x1F4AA); pvpkill = @(0x1F5E1, 0xFE0F)
 }
 
 function Get-Emoji([string]$Key) {
@@ -343,11 +460,19 @@ function Format-Post([string]$Key, [string]$Message, [bool]$IsTest) {
     return (Get-Short $msg 1900)
 }
 
-function Send-Discord([string]$Webhook, [string]$Content, [byte[]]$Image) {
+# $MentionId: the player's own Discord user ID (from /buddy), shown as their
+# @name at the start of the post. Only that one user can ever be mentioned, and
+# they're only notified if they ticked "Ping me".
+function Send-Discord([string]$Webhook, [string]$Content, [byte[]]$Image, [string]$MentionId, [bool]$Ping) {
+    $mentions = @{ parse = @() }   # never @everyone, @here or roles
+    if ($MentionId -match '^\d{17,20}$') {
+        $Content = "<@$MentionId> " + $Content
+        if ($Ping) { $mentions.users = @($MentionId) } else { $mentions.users = @() }
+    }
     $payload = @{
         username         = 'Buddy'
         content          = $Content
-        allowed_mentions = @{ parse = @() }   # never ping anyone
+        allowed_mentions = $mentions
     }
     if ($Image) { $payload.attachments = @(@{ id = 0; filename = 'ding.jpg' }) }
     $json = ConvertTo-Json -InputObject $payload -Depth 5 -Compress
@@ -400,7 +525,7 @@ function Publish-Event($Marker, $Settings, [string]$ImagePath) {
         try { $image = Get-UploadImage $ImagePath } catch { Write-Log "Couldn't read the screenshot, posting text only: $($_.Exception.Message)" }
     }
     $script:LastPost = Get-Date
-    if (Send-Discord $Settings.Webhook $content $image) {
+    if (Send-Discord $Settings.Webhook $content $image $Settings.DiscordId $Settings.PingMe) {
         Write-Log ("Posted {0}{1}" -f $Marker.Key, $(if ($image) { ' with screenshot' } else { '' }))
     }
 }
@@ -439,6 +564,7 @@ function Invoke-RecapCheck($Flavors) {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $posted = Get-PostedState
     $changed = $false
+    $wowRunning = $null
     foreach ($fl in $Flavors) {
         foreach ($acct in @(Get-AllAccountSettings $fl.Path)) {
             if (-not $acct.RecapEnabled -or -not $acct.Webhook) { continue }
@@ -447,8 +573,14 @@ function Invoke-RecapCheck($Flavors) {
                 $weekEnd = $ws + $Week
                 if ($now -lt $weekEnd) { continue }                    # week not over yet
                 if ($now -gt $weekEnd + 14 * 86400) { continue }       # too old, never post
-                # wait until the game has saved after the reset, or a day has passed
-                if ($modified -lt $weekEnd -and $now -lt $weekEnd + 86400) { continue }
+                # wait until the game has saved after the reset (so the last session
+                # is in it); without that, wait 2 hours, or up to a day while WoW is
+                # still running (the player may be playing through the reset)
+                if ($modified -lt $weekEnd) {
+                    if ($now -lt $weekEnd + 7200) { continue }
+                    if ($null -eq $wowRunning) { $wowRunning = [bool](Get-Process -Name 'Wow*' -ErrorAction SilentlyContinue) }
+                    if ($wowRunning -and $now -lt $weekEnd + 86400) { continue }
+                }
                 $id = '{0}|{1}|{2}' -f $fl.Name, $acct.Account, $ws
                 if ($posted.Contains($id)) { continue }
                 $text = $acct.Recaps[$ws]
@@ -457,7 +589,8 @@ function Invoke-RecapCheck($Flavors) {
                 foreach ($chunk in (Split-Message $text 1850)) {
                     $msg = if ($first) { (Get-Emoji 'recap') + ' ' + $chunk } else { $chunk }
                     $msg = [regex]::Replace($msg, '@(everyone|here)', ('@' + [char]0x200B + '$1'))
-                    if (-not (Send-Discord $acct.Webhook $msg $null)) { $ok = $false; break }
+                    $mid = if ($first) { $acct.DiscordId } else { $null }
+                    if (-not (Send-Discord $acct.Webhook $msg $null $mid $acct.PingMe)) { $ok = $false; break }
                     $first = $false
                     Start-Sleep -Milliseconds 1200
                 }

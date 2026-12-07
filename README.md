@@ -8,7 +8,7 @@ Buddy  [APP]
 [screenshot]
 ```
 
-Works with WoW: Forever, Classic Era / Season of Discovery / Hardcore, TBC Anniversary and MoP Classic. Windows only.
+Works with WoW: Forever, Classic Era / Season of Discovery / Hardcore, TBC Anniversary and MoP Classic, on **Windows and macOS**.
 
 ## What it posts
 
@@ -44,7 +44,9 @@ Screenshots you take yourself are never posted. Only the ones the addon tags. Th
 ## Setup
 
 1. **Install the addon** from CurseForge (or copy the `DiscordBuddy` folder into `World of Warcraft\<version>\Interface\AddOns`).
-2. **Install DiscordBuddy Companion:** download the latest release zip from the Releases page, unzip it, and double-click **`Install.cmd`**. No admin rights or extra software needed: it uses the PowerShell that comes with Windows. It starts now and every time you sign in to Windows.
+2. **Install DiscordBuddy Companion** from the Releases page. No admin rights or extra software needed.
+   - **Windows:** download `DiscordBuddyCompanion-x.y.z.zip`, unzip it and double-click **`Install.cmd`**. It uses the PowerShell built into Windows and starts every time you sign in. If Windows says "Windows protected your PC", click **More info → Run anyway**.
+   - **Mac:** download `DiscordBuddyCompanion-Mac-x.y.z.zip`, unzip it, then **right-click `Install.command` → Open → Open**. Use right-click the first time, because the script isn't signed. It uses the JavaScript for Automation built into macOS and starts every time you log in.
 3. **Create a Discord webhook:** in Discord, open Server Settings → Integrations → Webhooks → New Webhook. Pick a channel, then click **Copy Webhook URL**.
 4. **Connect it in game:** type `/buddy`, paste the URL (Ctrl+V), click **Set**, then **Save & Reload**.
 5. Click **Send test post**. A `[test]` post should show up in your channel within a few seconds.
@@ -53,14 +55,15 @@ Screenshots you take yourself are never posted. Only the ones the addon tags. Th
 
 - **Post to Discord:** master on/off switch. **Weekly recap:** on/off.
 - **Post when...:** choose events.
-- **Message for:** click to choose an event, then edit its message. `{name}`, `{level}`, `{detail}` and `{zone}` are filled in. Discord formatting such as `**bold**` works. **Default** restores the original.
+- **Message for:** pick an event from the dropdown, then edit its message. `{name}`, `{level}`, `{detail}` and `{zone}` are filled in. Discord formatting such as `**bold**` works. **Default** restores the original.
 - **Screenshot:** *chat hidden* (default, keeps whispers and party chat out of the post), *everything*, or *text only*.
+- **Your Discord ID (optional):** tags your posts with your @name. In Discord, turn on Settings → Advanced → Developer Mode, right-click your name → **Copy User ID**, paste it here and click **Set**. The tag is silent unless you tick **Ping me**. Only your own ID can be mentioned; @everyone, @here and roles are always blocked. Needs companion 1.3.0 or newer.
 
 Other commands: `/buddy test`, `/buddy recap` (preview this week's recap in chat), `/buddy on`, `/buddy off`, `/buddy name` (shows the name that will be posted).
 
 ## Troubleshooting
 
-The log is at `%LOCALAPPDATA%\DiscordBuddy\companion.log`. Paste that path into File Explorer's address bar to open the folder.
+The log is at `%LOCALAPPDATA%\DiscordBuddy\companion.log` on Windows (paste it into File Explorer's address bar), or `~/Library/Application Support/DiscordBuddy/companion.log` on Mac (in Finder, use **Go → Go to Folder**). On Mac, `Status.command` shows whether it's running, plus the latest log lines.
 
 | Log says | Fix |
 |---|---|
@@ -68,12 +71,12 @@ The log is at `%LOCALAPPDATA%\DiscordBuddy\companion.log`. Paste that path into 
 | *No valid webhook saved* | In game: `/buddy`, paste the webhook, click **Set**, then **Save & Reload**. |
 | *HTTP 401* or *HTTP 404* | The webhook was deleted in Discord. Make a new one and set it again. |
 | *screenshots are TGA* | In WoW, type `/console screenshotFormat jpg`. |
-| Recap didn't post | Recaps post after the weekly reset once WoW has saved (log out or `/reload` after the reset), or a day after the reset at the latest. Only weeks with activity are posted. |
+| Recap didn't post | Recaps post after the weekly reset once WoW has saved (log out or `/reload` after the reset), or 2 hours after the reset if you're not playing (up to a day if WoW is left running). Only weeks with activity are posted. |
 | Nothing at all | Make sure `Install.cmd` ran. Check that Task Manager shows a Windows PowerShell process. |
 
 ## Uninstall
 
-Run **`Uninstall.cmd`** from the release zip. It stops DiscordBuddy Companion and removes its Startup shortcut and folder. Then remove the addon as normal.
+Run **`Uninstall.cmd`** (Windows) or **`Uninstall.command`** (Mac) from the release zip. It stops DiscordBuddy Companion and removes its startup entry and folder. Then remove the addon as normal.
 
 ## Security and privacy
 
@@ -81,7 +84,7 @@ See [SECURITY.md](SECURITY.md). In short:
 
 - **Your webhook is a password.** Anyone who has it can post to your channel. It's stored in WoW's settings file (`WTF\...\SavedVariables\DiscordBuddy.lua`), so don't share that folder. If it leaks, delete the webhook in Discord and make a new one.
 - **Where data goes:** DiscordBuddy Companion only ever connects to `https://discord.com/api/webhooks/...`, and only the screenshots the addon tagged are uploaded.
-- **What it runs:** it is a single readable PowerShell script. It doesn't download or run any other code, doesn't read game memory and doesn't need admin rights.
+- **What it runs:** a single readable script: PowerShell on Windows, JavaScript for Automation on Mac. It doesn't download or run any other code, doesn't read game memory and doesn't need admin rights.
 
 ## Support
 
